@@ -1,0 +1,4 @@
+import { NextRequest, NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+function admin() { const url = process.env.NEXT_PUBLIC_SUPABASE_URL; const key = process.env.SUPABASE_SERVICE_ROLE_KEY; return url && key ? createClient(url, key, { auth: { persistSession: false } }) : null; }
+export async function PATCH(req: NextRequest, { params }: { params: Promise<{ code: string; requestId: string }> }) { const { requestId } = await params; const db = admin(); if (!db) return NextResponse.json({ error: "Supabase is not configured" }, { status: 503 }); try { const body = await req.json(); const { data, error } = await db.rpc("respond_alliance", { p_request_id: requestId, p_player_id: body.playerId, p_accept: !!body.accept }); if (error) throw error; return NextResponse.json(data); } catch (e) { return NextResponse.json({ error: e instanceof Error ? e.message : "Invite response failed" }, { status: 409 }); } }

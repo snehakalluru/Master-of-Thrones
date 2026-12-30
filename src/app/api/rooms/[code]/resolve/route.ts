@@ -13,9 +13,14 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ cod
     if (actionError) throw actionError;
     const present = new Set((storedActions ?? []).map(a => a.player_id));
     if (present.size < room.players.length && room.phase_deadline && new Date(room.phase_deadline).getTime() > Date.now()) return NextResponse.json({ error: "Waiting for the action deadline", retryAfter: new Date(room.phase_deadline).getTime() - Date.now() + 100 }, { status: 409 });
-    if (present.size < room.players.length) { const { error: defaultError } = await db.rpc("fill_missing_defends", { p_code: code, p_round: body.round }); if (defaultError) throw defaultError; }
-    const { data: freshActions, error: freshError } = await db.from("actions").select("player_id,move,target_id").eq("room_id", room.id).eq("round", body.round);
-    if (freshError) throw freshError;
+    let freshActions = storedActions;
+    if (present.size < room.players.length) {
+      const { error: defaultError } = await db.rpc("fill_missing_defends", { p_code: code, p_round: body.round });
+      if (defaultError) throw defaultError;
+      const updated = await db.from("actions").select("player_id,move,target_id").eq("room_id", room.id).eq("round", body.round);
+      if (updated.error) throw updated.error;
+      freshActions = updated.data;
+    }
     const players: Player[] = room.players.map((p: any) => ({ id: p.id, name: p.name, avatar: p.avatar, diamonds: p.diamonds, team: p.team, isMaster: p.is_master, isBot: p.is_bot }));
     const actions: Action[] = (freshActions ?? []).map(a => ({ playerId: a.player_id, move: a.move, targetId: a.target_id ?? undefined, locked: true }));
     const alliances: Alliance[] = room.alliances.map((a: any) => ({ id: a.id, memberIds: a.member_ids }));

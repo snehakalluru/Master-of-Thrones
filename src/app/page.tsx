@@ -9,11 +9,29 @@ import { chooseBotMove, makeBots } from "@/lib/bots";
 import { supabase } from "@/lib/supabase";
 
 const phaseSeconds: Record<string, number> = { alliance: 20, action: 15, resolution: 10 };
-const tutorials = [
-  { icon: "💎", title: "Build your fortune", text: "Everyone starts with 100 Diamonds. Play 5 quick rounds and finish with the most to claim the Crown." },
-  { icon: "🛡️", title: "Choose your move", text: "Attack steals 40%. Defend blocks raids and reflects 20. Betray an ally to take 50%—if they defend, it backfires." },
-  { icon: "👑", title: "Allies & the Crown", text: "Allied raiders gain a 15% bonus. From Round 2, choose the Master's Army or Rebel for loyalty rewards and a Crown bounty." }
-];
+function GameGuide() {
+  return <div className="space-y-4 text-sm leading-relaxed text-slate-300">
+    <p>Everyone starts with <b className="text-amber-200">100 diamonds</b>. Finish round 5 with the most diamonds to win.</p>
+    <div>
+      <h4 className="font-bold text-amber-200">Form a squad · 20 seconds</h4>
+      <p>Invite up to two players or play solo. Humans choose whether to join. Bots accept immediately. Your squad stays together until someone betrays it.</p>
+    </div>
+    <div className="space-y-2">
+      <h4 className="font-bold text-amber-200">Lock one secret move · 15 seconds</h4>
+      <p><b className="text-red-300">Attack</b> an opponent to take 40% of their diamonds. Raiders split the loot. Allies who raid together each get a 15% bonus on their share.</p>
+      <p><b className="text-blue-300">Defend</b> to block every hit and take up to 20 diamonds from each raider. You defend automatically if time runs out.</p>
+      <p><b className="text-rose-300">Betray</b> an ally to take 50%. If they defend, you pay them up to 30 instead. Either way, the squad splits up.</p>
+    </div>
+    <div>
+      <h4 className="font-bold text-amber-200">Check the results · 10 seconds</h4>
+      <p>Moves resolve together. If two allies raid a player with 100 diamonds, each gets 20 plus a 3-diamond bonus. Reach zero before the last round and you get 15 for a comeback.</p>
+    </div>
+    <div>
+      <h4 className="font-bold text-amber-200">Choose a side from round 2</h4>
+      <p>The leader becomes Master and gets 50 diamonds in round 2. The Army gives 10% of its loot to the Master and earns 25 if the Master keeps the Crown. Rebels who raid the Master successfully split up to 30 extra diamonds.</p>
+    </div>
+  </div>;
+}
 const phaseTitle: Record<Phase, string> = { lobby: "The Great Hall", alliance: "Choose your allies", action: "Lock in your move", resolution: "The realm reacts", finished: "The Crown is claimed" };
 
 let audioContext: AudioContext | null = null;
@@ -25,7 +43,7 @@ function haptic() { try { if (typeof navigator !== "undefined" && typeof navigat
 function sorted(players: Player[]) { return [...players].sort((a, b) => b.diamonds - a.diamonds || a.name.localeCompare(b.name)); }
 function roomCode() { return String(Math.floor(1000 + Math.random() * 9000)); }
 type Invite = { id: string; from_player_id: string; to_player_id: string; round: number; status?: string; local?: boolean };
-type GameOps = { advanceAlliance: () => Promise<void>; nextRound: () => Promise<void>; resolve: (actions: Action[]) => Promise<void>; lockAction: (action: Action) => Promise<boolean> };
+type GameOps = { expireAction: () => Promise<void>; advanceAlliance: () => Promise<void>; nextRound: () => Promise<void>; resolve: (actions: Action[]) => Promise<void>; lockAction: (action: Action) => Promise<boolean> };
 
 export default function Home() {
   const [name, setName] = useState(""); const [avatar, setAvatar] = useState<string>(AVATARS[0]); const [joinCode, setJoinCode] = useState("");
@@ -33,12 +51,55 @@ export default function Home() {
   const [actions, setActions] = useState<Action[]>([]); const [events, setEvents] = useState<GameEvent[]>([]); const [phase, setPhase] = useState<Phase>("lobby"); const [round, setRound] = useState(0);
   const [version, setVersion] = useState(0); const [phaseDeadline, setPhaseDeadline] = useState<string | null>(null); const [invites, setInvites] = useState<Invite[]>([]); const [hostId, setHostId] = useState("");
   const [code, setCode] = useState(""); const [busy, setBusy] = useState(false); const [selectedTarget, setSelectedTarget] = useState(""); const [timer, setTimer] = useState(0);
-  const [tutorial, setTutorial] = useState(0); const [showTutorial, setShowTutorial] = useState(true); const [spectator, setSpectator] = useState(false); const [tournament, setTournament] = useState(false); const [sound, setSound] = useState(true);
+  const [spectator, setSpectator] = useState(false); const [tournament, setTournament] = useState(false); const [sound, setSound] = useState(true);
   const [tournamentCode, setTournamentCode] = useState(""); const [tournamentLookup, setTournamentLookup] = useState(""); const [bracket, setBracket] = useState<any>(null); const [impact, setImpact] = useState(false);
-  const [copied, setCopied] = useState(false); const timerStarted = useRef(false); const timerExpired = useRef(false); const roomChannel = useRef<any>(null); const roomDbId = useRef(""); const restored = useRef(false); const resolvedKey = useRef(""); const roomLink = useMemo(() => code && typeof window !== "undefined" ? `${window.location.origin}/?room=${code}` : "", [code]);
-  const gameOps = useRef<GameOps>({ advanceAlliance: async () => {}, nextRound: async () => {}, resolve: async () => {}, lockAction: async () => false });
+  const [copied, setCopied] = useState(false); const roomChannel = useRef<any>(null); const roomDbId = useRef(""); const restored = useRef(false); const resolvedKey = useRef(""); const roomLink = useMemo(() => code && typeof window !== "undefined" ? `${window.location.origin}/?room=${code}` : "", [code]);
+  const gameOps = useRef<GameOps>({ expireAction: async () => {}, advanceAlliance: async () => {}, nextRound: async () => {}, resolve: async () => {}, lockAction: async () => false });
   const leader = sorted(players)[0]; const myAction = actions.find(a => a.playerId === me?.id);
   const myAlliance = alliances.find(a => a.memberIds.includes(me?.id ?? ""));
+  const [inviteBusy, setInviteBusy] = useState(false);
+  const [inviteError, setInviteError] = useState("");
+  const [locking, setLocking] = useState(false);
+  const refreshSequence = useRef(0);
+  const squad = players.filter(p => myAlliance?.memberIds.includes(p.id));
+  const currentPlayer = players.find(p => p.id === me?.id);
+  const opponents = players.filter(p => p.id !== me?.id && !p.eliminated);
+  const protectedTarget = (p: Player) =>
+    (currentPlayer?.team === "loyalist" && p.isMaster) || (currentPlayer?.isMaster && p.team === "loyalist");
+  const allies = opponents.filter(p => myAlliance?.memberIds.includes(p.id) && !protectedTarget(p));
+  const enemies = opponents.filter(p => !myAlliance?.memberIds.includes(p.id) && !protectedTarget(p));
+  const betrayTarget = allies.find(p => p.id === selectedTarget) ?? (!selectedTarget && allies.length === 1 ? allies[0] : undefined);
+  const attackTarget = enemies.find(p => p.id === selectedTarget) ?? (!selectedTarget ? enemies[0] : undefined);
+  const incoming = invites.filter(i => i.round === round && i.to_player_id === me?.id && !myAlliance &&
+    !alliances.some(a => a.memberIds.includes(i.from_player_id) && a.memberIds.length >= 3));
+  const available = opponents.filter(p => !alliances.some(a => a.memberIds.includes(p.id)) &&
+    !incoming.some(i => i.from_player_id === p.id));
+
+  useEffect(() => {
+    setSelectedTarget("");
+    setInviteError("");
+  }, [code, phase, round]);
+
+  const refreshCurrentRoom = useCallback(async () => {
+    if (!supabase || !code) return;
+    const sequence = ++refreshSequence.current;
+    const response = await fetch(`/api/rooms/${code}`);
+    if (!response.ok) return;
+    const room = await response.json();
+    if (sequence !== refreshSequence.current) return;
+    roomDbId.current = room.id;
+    setPlayers((room.players ?? []).map((p: any) => ({ id: p.id, name: p.name, avatar: p.avatar, diamonds: p.diamonds, team: p.team, isMaster: p.is_master, crown: p.crown, isBot: p.is_bot })));
+    setAlliances((room.alliances ?? []).map((a: any) => ({ id: a.id, memberIds: a.member_ids })));
+    setActions((room.actions ?? []).map((a: any) => ({ playerId: a.player_id, move: a.move, targetId: a.target_id ?? undefined, locked: true })));
+    setEvents(room.latest_events ?? []);
+    setInvites(room.pending_invites ?? []);
+    setPhase(room.phase);
+    setRound(room.round);
+    setVersion(room.round_version ?? 0);
+    setPhaseDeadline(room.phase_deadline);
+    setHostId(room.host_id);
+    if (room.tournament_code) setTournamentCode(room.tournament_code);
+  }, [code]);
 
   useEffect(() => { const query = new URLSearchParams(location.search).get("room"); if (query) setJoinCode(query); }, []);
   useEffect(() => {
@@ -49,37 +110,61 @@ export default function Home() {
         void fetch(`/api/rooms/${saved.roomCode}?playerId=${encodeURIComponent(saved.playerId)}`).then(async response => { if (!response.ok) throw new Error("No saved room"); let room = await response.json(); if (room.redirectCode) { saved.roomCode = room.redirectCode; const movedResponse = await fetch(`/api/rooms/${saved.roomCode}?playerId=${encodeURIComponent(saved.playerId)}`); if (!movedResponse.ok) throw new Error("Tournament room could not be restored"); room = await movedResponse.json(); } const rawMe = room.players?.find((p: any) => p.id === saved.playerId); if (!rawMe) throw new Error("Player no longer in room");
           roomDbId.current = room.id; setMe({ id: rawMe.id, name: rawMe.name, avatar: rawMe.avatar, diamonds: rawMe.diamonds, team: rawMe.team, isMaster: rawMe.is_master, crown: rawMe.crown }); setCode(room.code); setPlayers((room.players ?? []).map((p: any) => ({ id: p.id, name: p.name, avatar: p.avatar, diamonds: p.diamonds, team: p.team, isMaster: p.is_master, crown: p.crown, isBot: p.is_bot }))); setAlliances((room.alliances ?? []).map((a: any) => ({ id: a.id, memberIds: a.member_ids }))); setActions((room.actions ?? []).map((a: any) => ({ playerId: a.player_id, move: a.move, targetId: a.target_id ?? undefined, locked: true }))); setEvents(room.latest_events ?? []); setInvites(room.pending_invites ?? []); setPhase(room.phase); setRound(room.round); setVersion(room.round_version ?? 0); setPhaseDeadline(room.phase_deadline); setHostId(room.host_id); setTournamentCode(room.tournament_code ?? saved.tournamentCode ?? "");
         }).catch(() => localStorage.removeItem("mot-session"));
-      } else if (saved.snapshot) { const s = saved.snapshot; setMe(s.me); setCode(s.code); setPlayers(s.players); setAlliances(s.alliances); setActions(s.actions); setEvents(s.events); setPhase(s.phase); setRound(s.round); setVersion(s.version ?? 0); setPhaseDeadline(s.phaseDeadline ?? null); }
+      } else if (saved.snapshot) { const s = saved.snapshot; setMe(s.me); setHostId(s.me.id); setCode(s.code); setPlayers(s.players); setAlliances(s.alliances); setActions(s.actions); setEvents(s.events); setPhase(s.phase); setRound(s.round); setVersion(s.version ?? 0); setPhaseDeadline(s.phaseDeadline ?? null); }
     } catch { try { localStorage.removeItem("mot-session"); } catch {} }
   }, []);
   useEffect(() => { try { if (!me || !code) return; const snapshot = supabase ? undefined : { me, code, players, alliances, actions, events, phase, round, version, phaseDeadline }; localStorage.setItem("mot-session", JSON.stringify({ playerId: me.id, roomCode: code, snapshot, tournamentCode })); } catch {} }, [me, code, players, alliances, actions, events, phase, round, version, phaseDeadline, tournamentCode]);
-  useEffect(() => { if (!showTutorial || phase !== "lobby") return; const id = window.setTimeout(() => { if (tutorial >= tutorials.length - 1) setShowTutorial(false); else setTutorial(t => t + 1); }, 7000); return () => clearTimeout(id); }, [showTutorial, tutorial, phase]);
   useEffect(() => {
+    refreshSequence.current++;
     if (!code || !supabase) return; const channel = supabase.channel(`room:${code}`, { config: { presence: { key: me?.id ?? "spectator" } } }); roomChannel.current = channel;
-    const applyRoom = (room: any) => { roomDbId.current = room.id; setPlayers((room.players ?? []).map((p: any) => ({ id: p.id, name: p.name, avatar: p.avatar, diamonds: p.diamonds, team: p.team, isMaster: p.is_master, crown: p.crown, isBot: p.is_bot }))); setAlliances((room.alliances ?? []).map((a: any) => ({ id: a.id, memberIds: a.member_ids }))); setActions((room.actions ?? []).map((a: any) => ({ playerId: a.player_id, move: a.move, targetId: a.target_id ?? undefined, locked: true }))); setEvents(room.latest_events ?? []); setInvites(room.pending_invites ?? []); setPhase(room.phase); setRound(room.round); setVersion(room.round_version ?? 0); setPhaseDeadline(room.phase_deadline); setHostId(room.host_id); if (room.tournament_code) setTournamentCode(room.tournament_code); };
-    const refresh = async () => { const response = await fetch(`/api/rooms/${code}`); if (response.ok) applyRoom(await response.json()); };
-    channel.on("broadcast", { event: "room-state" }, ({ payload }) => { if (payload.players) setPlayers(payload.players); if (payload.phase) setPhase(payload.phase); if (typeof payload.round === "number") setRound(payload.round); if (typeof payload.version === "number") setVersion(payload.version); if (payload.actions) setActions(payload.actions); if (payload.alliances) setAlliances(payload.alliances); if (payload.events) setEvents(payload.events); });
+    const refresh = () => refreshCurrentRoom().catch(() => {
+      // The next room event retries after a temporary disconnect.
+    });
+    channel.on("broadcast", { event: "room-state" }, refresh);
     channel.on("broadcast", { event: "tournament-start" }, ({ payload }) => { const assignment = payload.assignments?.find((item: any) => item.playerId === me?.id); if (assignment) { roomDbId.current = assignment.roomId; setTournamentCode(payload.tournamentCode); setCode(assignment.code); setPlayers(assignment.players); setPhase("alliance"); setRound(1); setVersion(1); setPhaseDeadline(new Date(Date.now() + 20000).toISOString()); } });
     channel.on("postgres_changes", { event: "*", schema: "public", table: "rooms", filter: roomDbId.current ? `id=eq.${roomDbId.current}` : undefined }, refresh)
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "players", filter: roomDbId.current ? `room_id=eq.${roomDbId.current}` : undefined }, refresh)
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "actions", filter: roomDbId.current ? `room_id=eq.${roomDbId.current}` : undefined }, ({ new: row }: any) => { if (row.room_id === roomDbId.current && row.round === round) setActions(current => [...current.filter(a => a.playerId !== row.player_id), { playerId: row.player_id, move: row.move, targetId: row.target_id ?? undefined, locked: true }]); })
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "pending_alliances", filter: roomDbId.current ? `room_id=eq.${roomDbId.current}` : undefined }, refresh)
+      .on("postgres_changes", { event: "*", schema: "public", table: "pending_alliances", filter: roomDbId.current ? `room_id=eq.${roomDbId.current}` : undefined }, refresh)
       .on("postgres_changes", { event: "*", schema: "public", table: "alliances", filter: roomDbId.current ? `room_id=eq.${roomDbId.current}` : undefined }, refresh)
       .subscribe(async status => { if (status === "SUBSCRIBED") { await channel.track({ name: me?.name ?? "Spectator", online_at: new Date().toISOString() }); await refresh(); } });
     return () => { roomChannel.current = null; void channel.unsubscribe(); };
-  }, [code, me?.id, me?.name, round]);
-  useEffect(() => { if (!code || phase === "lobby" || phase === "finished") return; timerStarted.current = true; timerExpired.current = false; const remaining = () => phaseDeadline ? Math.max(0, Math.ceil((new Date(phaseDeadline).getTime() - Date.now()) / 1000)) : phaseSeconds[phase] ?? 0; setTimer(remaining()); const id = window.setInterval(() => { const next = remaining(); if (next <= 0) timerExpired.current = true; setTimer(next); }, 500); return () => clearInterval(id); }, [phase, round, code, phaseDeadline]);
-  useEffect(() => { if (!code || !["alliance", "action"].includes(phase) || (supabase && me?.id !== hostId)) return; const key = `bots-done-${code}-${round}-${phase}`; try { if (sessionStorage.getItem(key)) return; sessionStorage.setItem(key, "1"); } catch {} const bots = players.filter(p => p.isBot); if (!bots.length) return; if (phase === "alliance") { if (round === 1 && !supabase) { const free = bots.filter(p => !alliances.some(a => a.memberIds.includes(p.id))); if (free.length > 1 && Math.random() < .55) setAlliances(a => [...a, { id: crypto.randomUUID(), memberIds: free.slice(0, Math.min(3, free.length)).map(p => p.id) }]); } else if (round >= 2) { for (const bot of bots.filter(p => !p.isMaster)) { const team = Math.random() < .55 ? "loyalist" : "rebel"; if (supabase) void fetch(`/api/rooms/${code}/team`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: bot.id, round, team }) }); setPlayers(ps => ps.map(p => p.id === bot.id ? { ...p, team } : p)); } } } else { for (const bot of bots) void gameOps.current.lockAction(chooseBotMove(bot, players, alliances, round, players.find(p => p.isMaster)?.id)); } }, [phase, players, alliances, round, code, hostId, me?.id]);
-  useEffect(() => { if (timer !== 0 || !timerStarted.current || !timerExpired.current || !code || phase === "lobby" || phase === "finished") return; timerStarted.current = false; const id = setTimeout(() => { if (phase === "alliance") gameOps.current.advanceAlliance(); else if (phase === "action") { const complete = players.map(p => actions.find(a => a.playerId === p.id) ?? { playerId: p.id, move: "DEFEND" as const, locked: true }); setActions(complete); void gameOps.current.resolve(complete); } else if (phase === "resolution") gameOps.current.nextRound(); }, 600); return () => clearTimeout(id); }, [timer, phase, code, actions, players, round]);
+  }, [code, me?.id, me?.name, round, refreshCurrentRoom]);
+  useEffect(() => {
+    if (!code || phase === "lobby" || phase === "finished") return;
+    const deadline = phaseDeadline ? Date.parse(phaseDeadline) : Date.now() + phaseSeconds[phase] * 1000;
+    const tick = () => setTimer(Math.max(0, Math.ceil((deadline - Date.now()) / 1000)));
+    tick();
+    const interval = window.setInterval(tick, 250);
+    const timeout = window.setTimeout(() => {
+      if (phase === "alliance") void gameOps.current.advanceAlliance();
+      if (phase === "action") void gameOps.current.expireAction();
+      if (phase === "resolution") void gameOps.current.nextRound();
+    }, Math.max(0, deadline - Date.now()) + 200);
+    return () => {
+      clearInterval(interval);
+      clearTimeout(timeout);
+    };
+  }, [phase, round, code, phaseDeadline]);
+  useEffect(() => { if (!code || !["alliance", "action"].includes(phase) || (supabase && me?.id !== hostId)) return; const key = `bots-done-${code}-${round}-${phase}`; try { if (sessionStorage.getItem(key)) return; sessionStorage.setItem(key, "1"); } catch {} const bots = players.filter(p => p.isBot); if (!bots.length) return; if (phase === "alliance") { if (round >= 2) { for (const bot of bots.filter(p => !p.isMaster)) { const team = Math.random() < .55 ? "loyalist" : "rebel"; if (supabase) void fetch(`/api/rooms/${code}/team`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: bot.id, round, team }) }); setPlayers(ps => ps.map(p => p.id === bot.id ? { ...p, team } : p)); } } } else { for (const bot of bots) void gameOps.current.lockAction(chooseBotMove(bot, players, alliances, round, players.find(p => p.isMaster)?.id)); } }, [phase, players, alliances, round, code, hostId, me?.id]);
+  async function expireAction() {
+    const key = `${code}:${round}`;
+    if (resolvedKey.current === key) return;
+    resolvedKey.current = key;
+    const complete = players.map(p => actions.find(a => a.playerId === p.id) ??
+      { playerId: p.id, move: "DEFEND" as const, locked: true });
+    await resolve(complete);
+  }
   useEffect(() => { if (phase === "finished" && leader) { void confetti({ particleCount: 140, spread: 85, origin: { y: .6 }, colors: ["#e8b94f", "#ffffff", "#c47c27"] }); } }, [phase, leader]);
   useEffect(() => { if (phase !== "action" || !players.length || actions.length < players.length) return; const key = `${code}:${round}`; if (resolvedKey.current === key) return; resolvedKey.current = key; void gameOps.current.resolve(actions); }, [actions, players.length, phase, round, code]);
   useEffect(() => { if (!tournamentCode || !supabase) return; let stopped = false; const check = async () => { const response = await fetch(`/api/tournaments/${tournamentCode}`); if (!response.ok || stopped) return; const data = await response.json(); setBracket(data); if (data.finaleCode && data.heats?.some((heat: any) => heat.winner?.id === me?.id)) { const finale = await fetch(`/api/rooms/${data.finaleCode}`); if (!finale.ok || stopped) return; const room = await finale.json(); if (room.players?.some((p: any) => p.id === me?.id)) { roomDbId.current = room.id; setCode(data.finaleCode); setPlayers((room.players ?? []).map((p: any) => ({ id: p.id, name: p.name, avatar: p.avatar, diamonds: p.diamonds, team: p.team, isMaster: p.is_master, crown: p.crown }))); setActions((room.actions ?? []).map((a: any) => ({ playerId: a.player_id, move: a.move, targetId: a.target_id ?? undefined, locked: true }))); setEvents(room.latest_events ?? []); setInvites(room.pending_invites ?? []); setHostId(room.host_id); setPhase(room.phase); setRound(room.round); setVersion(room.round_version); setPhaseDeadline(room.phase_deadline); } } }; void check(); const id = window.setInterval(() => void check(), 2500); return () => { stopped = true; clearInterval(id); }; }, [tournamentCode, me?.id]);
-  const notifyState = useCallback((nextPlayers: Player[], nextPhase: Phase, nextRound: number, nextActions = actions, nextAlliances = alliances, nextEvents = events) => { if (supabase && roomChannel.current) void roomChannel.current.send({ type: "broadcast", event: "room-state", payload: { players: nextPlayers, phase: nextPhase, round: nextRound, version, actions: nextActions, alliances: nextAlliances, events: nextEvents } }); }, [actions, alliances, events, version]);
-  async function transition(next: Phase, from: Phase = phase) { if (supabase) { const response = await fetch(`/api/rooms/${code}/phase`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version, from, to: next }) }); const data = await response.json(); if (!response.ok) { await refreshCurrentRoom(); throw new Error(data.error); } setVersion(data.version); setRound(data.round); setPhaseDeadline(data.deadline); setPhase(next); notifyState(players, next, data.round); return data; } const nextRound = from === "lobby" ? 1 : from === "resolution" && next === "alliance" ? round + 1 : round; setVersion(version + 1); setRound(nextRound); setPhase(next); setPhaseDeadline(new Date(Date.now() + (phaseSeconds[next] ?? 0) * 1000).toISOString()); return { round: nextRound, version: version + 1 }; }
-  async function refreshCurrentRoom() { if (!supabase || !code) return; const response = await fetch(`/api/rooms/${code}`); if (!response.ok) return; const room = await response.json(); roomDbId.current = room.id; setPlayers((room.players ?? []).map((p: any) => ({ id: p.id, name: p.name, avatar: p.avatar, diamonds: p.diamonds, team: p.team, isMaster: p.is_master, crown: p.crown, isBot: p.is_bot }))); setAlliances((room.alliances ?? []).map((a: any) => ({ id: a.id, memberIds: a.member_ids }))); setActions((room.actions ?? []).map((a: any) => ({ playerId: a.player_id, move: a.move, targetId: a.target_id ?? undefined, locked: true }))); setEvents(room.latest_events ?? []); setInvites(room.pending_invites ?? []); setPhase(room.phase); setRound(room.round); setVersion(room.round_version ?? 0); setPhaseDeadline(room.phase_deadline); setHostId(room.host_id); if (room.tournament_code) setTournamentCode(room.tournament_code); }
+  const notifyState = useCallback(() => {
+    if (supabase && roomChannel.current) void roomChannel.current.send({ type: "broadcast", event: "room-state", payload: {} });
+  }, []);
+  async function transition(next: Phase, from: Phase = phase) { if (supabase) { const response = await fetch(`/api/rooms/${code}/phase`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version, from, to: next }) }); const data = await response.json(); if (!response.ok) { await refreshCurrentRoom(); throw new Error(data.error); } refreshSequence.current++; setVersion(data.version); setRound(data.round); setPhaseDeadline(data.deadline); setPhase(next); notifyState(); return data; } const nextRound = from === "lobby" ? 1 : from === "resolution" && next === "alliance" ? round + 1 : round; setVersion(version + 1); setRound(nextRound); setPhase(next); setPhaseDeadline(new Date(Date.now() + (phaseSeconds[next] ?? 0) * 1000).toISOString()); return { round: nextRound, version: version + 1 }; }
   async function createRoom() { if (!name.trim()) return; armAudio(); setBusy(true); const id = crypto.randomUUID(); let room = roomCode(); let dbId = ""; if (supabase) { try { const res = await fetch("/api/rooms", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: id, name: name.trim(), avatar, tournament }) }); const data = await res.json(); if (!res.ok) throw new Error(data.error); room = data.code; dbId = data.id; } catch (e) { alert(e instanceof Error ? e.message : "Could not create room"); setBusy(false); return; } } const p: Player = { id, name: name.trim().slice(0, 18), avatar, diamonds: 100, team: "free" }; roomDbId.current = dbId; setMe(p); setPlayers([p]); setHostId(id); setCode(room); setPhase("lobby"); setBusy(false); }
   async function joinRoom() { if (!name.trim() || joinCode.trim().length !== 4) return; armAudio(); const id = crypto.randomUUID(); if (supabase) { const res = await fetch(`/api/rooms/${joinCode.trim()}/players`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: id, name: name.trim(), avatar }) }); const data = await res.json(); if (!res.ok) { alert(data.error); return; } } const p: Player = { id, name: name.trim().slice(0, 18), avatar, diamonds: 100, team: "free" }; setMe(p); setCode(joinCode.trim()); if (supabase) { const res = await fetch(`/api/rooms/${joinCode.trim()}`); const room = await res.json(); roomDbId.current = room.id; const next = (room.players ?? []).map((x: any) => ({ id: x.id, name: x.name, avatar: x.avatar, diamonds: x.diamonds, team: x.team, isMaster: x.is_master, isBot: x.is_bot, crown: x.crown })); setPlayers(next); setAlliances((room.alliances ?? []).map((a: any) => ({ id: a.id, memberIds: a.member_ids }))); setActions((room.actions ?? []).map((a: any) => ({ playerId: a.player_id, move: a.move, targetId: a.target_id ?? undefined, locked: true }))); setInvites(room.pending_invites ?? []); setPhase(room.phase ?? "lobby"); setRound(room.round ?? 0); setVersion(room.round_version ?? 0); setPhaseDeadline(room.phase_deadline); setHostId(room.host_id); setTournamentCode(room.tournament_code ?? ""); } else setPlayers([p]); }
-  async function addBots() { const count = Math.min(5, 100 - players.length); const bots = makeBots(count, players); if (supabase && code) { const res = await fetch(`/api/rooms/${code}/players`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ players: bots }) }); if (!res.ok) { alert((await res.json()).error); return; } } const next = [...players, ...bots]; setPlayers(next); notifyState(next, phase, round); }
+  async function addBots() { const count = Math.min(5, 100 - players.length); const bots = makeBots(count, players); if (supabase && code) { const res = await fetch(`/api/rooms/${code}/players`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ players: bots }) }); if (!res.ok) { alert((await res.json()).error); return; } } const next = [...players, ...bots]; setPlayers(next); notifyState(); }
   async function startGame() {
     armAudio();
     if (tournament && players.length < 13) { alert("Tournament Mode needs at least 13 players. Add the office roster, then start."); return; }
@@ -88,22 +173,77 @@ export default function Home() {
     if (players.length < 2) return; try { await transition("alliance", "lobby"); } catch (e) { alert(e instanceof Error ? e.message : "Could not start game"); }
   }
   async function advanceAlliance() { setInvites([]); try { await transition("action", "alliance"); } catch (e) { if (!supabase) alert(e instanceof Error ? e.message : "Could not advance phase"); } }
-  async function invitePlayer(id: string) { if (!me) return; if (supabase) { const res = await fetch(`/api/rooms/${code}/alliance-requests`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ round, fromPlayerId: me.id, toPlayerId: id }) }); const data = await res.json(); if (!res.ok) alert(data.error); else setInvites(v => [...v, { id: data.request_id, from_player_id: me.id!, to_player_id: id, round }]); } else setInvites(v => [...v, { id: crypto.randomUUID(), from_player_id: me.id, to_player_id: id, round, local: true }]); }
-  async function respondInvite(invite: Invite, accept: boolean) { if (!me) return; if (supabase && !invite.local) { const response = await fetch(`/api/rooms/${code}/alliance-requests/${invite.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: me.id, accept }) }); const data = await response.json(); if (!response.ok) { alert(data.error); return; } await refreshCurrentRoom(); } else if (accept) { setAlliances(a => [...a, { id: invite.id, memberIds: [invite.from_player_id, invite.to_player_id] }]); } setInvites(v => v.filter(item => item.id !== invite.id)); }
-  async function chooseTeam(team: "loyalist" | "rebel") { if (!me || players.find(p => p.id === me.id)?.isMaster) return; if (supabase) { const response = await fetch(`/api/rooms/${code}/team`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: me.id, round, team }) }); if (!response.ok) { alert((await response.json()).error); return; } } const next = players.map(p => p.id === me.id ? { ...p, team } : p); setPlayers(next); notifyState(next, phase, round); }
-  async function resolve(submitted: Action[]) { if (!supabase) { setPhase("resolution"); setPhaseDeadline(new Date(Date.now() + 10000).toISOString()); } let result; if (supabase) { try { const res = await fetch(`/api/rooms/${code}/resolve`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ round }) }); const data = await res.json(); if (!res.ok) { if (res.status === 409 && data.error === "Waiting for the action deadline") { resolvedKey.current = ""; setTimeout(() => void resolve(submitted), Math.max(250, data.retryAfter ?? 1000)); return; } throw new Error(data.error); } result = data; if (typeof data.version === "number") setVersion(data.version); if (data.deadline) setPhaseDeadline(data.deadline); setPhase("resolution"); } catch { resolvedKey.current = ""; await refreshCurrentRoom(); return; } } else result = resolveRound({ players, actions: submitted, alliances, round, masterId: players.find(p => p.isMaster)?.id }); setPlayers(result.players); setEvents(result.events); setAlliances(result.alliances); notifyState(result.players, "resolution", round, submitted, result.alliances, result.events); const move = submitted.find(a => a.playerId === me?.id)?.move; if (sound) playTone(move === "DEFEND" ? "shield" : move ? "clash" : "chime"); if (submitted.some(a => a.move === "BETRAY")) { haptic(); setImpact(true); setTimeout(() => setImpact(false), 240); } }
+  async function updateInvite(playerId: string, reply?: { id: string; accept: boolean }) {
+    if (!me || inviteBusy || phase !== "alliance") return;
+    setInviteBusy(true);
+    setInviteError("");
+    try {
+      if (!supabase) {
+        if (reply || !players.some(p => p.id === playerId && p.isBot)) return;
+        if (myAlliance && myAlliance.memberIds.length >= 3) return;
+        if (myAlliance) {
+          setAlliances(list => list.map(a => a.id === myAlliance.id
+            ? { ...a, memberIds: [...a.memberIds, playerId] } : a));
+        } else {
+          setAlliances([...alliances, { id: crypto.randomUUID(), memberIds: [me.id, playerId] }]);
+        }
+        return;
+      }
+
+      const path = `/api/rooms/${code}/alliance-requests`;
+      const response = await fetch(reply ? `${path}/${reply.id}` : path, {
+        method: reply ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(reply ? { playerId: me.id, accept: reply.accept }
+          : { round, fromPlayerId: me.id, toPlayerId: playerId }),
+      });
+      if (!response.ok) setInviteError((await response.json()).error || "Invite unavailable.");
+      notifyState();
+      await refreshCurrentRoom();
+    } catch {
+      setInviteError("Couldn't confirm the invite. Check your connection and try again.");
+    } finally {
+      setInviteBusy(false);
+    }
+  }
+  async function chooseTeam(team: "loyalist" | "rebel") { if (!me || players.find(p => p.id === me.id)?.isMaster) return; if (supabase) { const response = await fetch(`/api/rooms/${code}/team`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: me.id, round, team }) }); if (!response.ok) { alert((await response.json()).error); return; } } const next = players.map(p => p.id === me.id ? { ...p, team } : p); setPlayers(next); notifyState(); }
+  async function resolve(submitted: Action[]) { if (!supabase) { setPhase("resolution"); setPhaseDeadline(new Date(Date.now() + 10000).toISOString()); } let result; if (supabase) { try { const res = await fetch(`/api/rooms/${code}/resolve`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ round }) }); const data = await res.json(); if (!res.ok) { if (res.status === 409 && data.error === "Waiting for the action deadline") { resolvedKey.current = ""; setTimeout(() => void resolve(submitted), Math.max(250, data.retryAfter ?? 1000)); return; } throw new Error(data.error); } result = data; if (typeof data.version === "number") setVersion(data.version); if (data.deadline) setPhaseDeadline(data.deadline); setPhase("resolution"); } catch { resolvedKey.current = ""; await refreshCurrentRoom(); return; } } else result = resolveRound({ players, actions: submitted, alliances, round, masterId: players.find(p => p.isMaster)?.id }); setPlayers(result.players); setEvents(result.events); setAlliances(result.alliances); notifyState(); const move = submitted.find(a => a.playerId === me?.id)?.move; if (sound) playTone(move === "DEFEND" ? "shield" : move ? "clash" : "chime"); if (submitted.some(a => a.move === "BETRAY")) { haptic(); setImpact(true); setTimeout(() => setImpact(false), 240); } }
   async function lockAction(action: Action) { if (supabase) { const res = await fetch(`/api/rooms/${code}/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ round, playerId: action.playerId, move: action.move, targetId: action.targetId }) }); if (!res.ok) { const data = await res.json(); alert(data.error); return false; } } setActions(current => [...current.filter(a => a.playerId !== action.playerId), { ...action, locked: true }]); return true; }
-  async function submitMove(move: Move) { if (!me || myAction) return; armAudio(); const validTarget = (p: Player) => move === "BETRAY" ? !!myAlliance?.memberIds.includes(p.id) : !myAlliance?.memberIds.includes(p.id); let target = selectedTarget; if (move !== "DEFEND" && (!target || !players.some(p => p.id === target && validTarget(p)))) target = players.find(p => p.id !== me.id && validTarget(p))?.id ?? ""; const action: Action = { playerId: me.id, move, targetId: move === "DEFEND" ? undefined : target, locked: true }; if (supabase) { setActions(a => [...a.filter(x => x.playerId !== me.id), action]); try { const res = await fetch(`/api/rooms/${code}/action`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ round, playerId: me.id, move, targetId: action.targetId }) }); const data = await res.json(); if (!res.ok) throw new Error(data.error); } catch (e) { setActions(a => a.filter(x => x.playerId !== me.id)); alert(e instanceof Error ? e.message : "Move could not be locked"); return; } } else setActions(current => [...current.filter(a => a.playerId !== me.id), action]); if (sound) playTone(move === "DEFEND" ? "shield" : "clash"); if (move !== "DEFEND") { haptic(); setImpact(true); setTimeout(() => setImpact(false), 240); } }
-  async function nextRound() { setActions([]); setEvents([]); if (round >= 5) { if (supabase) { try { await transition("finished", "resolution"); } catch {} } else { setPhase("finished"); notifyState(players, "finished", round, [], alliances, []); } return; } if (supabase) { try { await transition("alliance", "resolution"); } catch {} } else { const nextRoundNum = round + 1; const master = sorted(players)[0]; const nextPlayers = players.map(p => ({ ...p, team: nextRoundNum >= 2 && p.id === master?.id ? "master" as const : p.team, isMaster: nextRoundNum >= 2 && p.id === master?.id })); setPlayers(nextPlayers); await transition("alliance", "resolution"); notifyState(nextPlayers, "alliance", nextRoundNum, [], alliances, []); } }
+  async function submitMove(move: Move) {
+    if (!me || locking || myAction || phase !== "action") return;
+    const target = move === "BETRAY" ? betrayTarget : attackTarget;
+    if (move !== "DEFEND" && !target) return;
+    armAudio();
+    const action: Action = { playerId: me.id, move, targetId: move === "DEFEND" ? undefined : target?.id, locked: true };
+    setLocking(true);
+    try {
+      if (!await lockAction(action)) return;
+      if (sound) playTone(move === "DEFEND" ? "shield" : "clash");
+      if (move !== "DEFEND") {
+        haptic();
+        setImpact(true);
+        setTimeout(() => setImpact(false), 240);
+      }
+    } catch {
+      await refreshCurrentRoom();
+    } finally {
+      setLocking(false);
+    }
+  }
+  async function nextRound() { setActions([]); setEvents([]); if (round >= 5) { if (supabase) { try { await transition("finished", "resolution"); } catch {} } else { setPhase("finished"); notifyState(); } return; } if (supabase) { try { await transition("alliance", "resolution"); } catch {} } else { const nextRoundNum = round + 1; const master = sorted(players)[0]; const nextPlayers = players.map(p => ({ ...p, team: nextRoundNum >= 2 && p.id === master?.id ? "master" as const : p.team, isMaster: nextRoundNum >= 2 && p.id === master?.id })); setPlayers(nextPlayers); await transition("alliance", "resolution"); notifyState(); } }
   async function copyLink() { if (!roomLink) return; try { await navigator.clipboard.writeText(roomLink); setCopied(true); setTimeout(() => setCopied(false), 1600); } catch {} }
-  function reset() { try { localStorage.removeItem("mot-session"); } catch {} setMe(null); setPlayers([]); setActions([]); setEvents([]); setAlliances([]); setInvites([]); setPhase("lobby"); setRound(0); setVersion(0); setCode(""); setSpectator(false); setTournamentCode(""); setBracket(null); }
-  gameOps.current = { advanceAlliance, nextRound, resolve, lockAction };
+  function reset() { refreshSequence.current++; try { localStorage.removeItem("mot-session"); } catch {} setMe(null); setPlayers([]); setActions([]); setEvents([]); setAlliances([]); setInvites([]); setPhase("lobby"); setRound(0); setVersion(0); setCode(""); setSpectator(false); setTournamentCode(""); setBracket(null); }
+  gameOps.current = { expireAction, advanceAlliance, nextRound, resolve, lockAction };
 
   return <main className="safe-page royal-bg noise min-h-[100dvh]">
     <div className="mx-auto max-w-5xl">
       <header className="mb-8 flex items-center justify-between"><div className="flex items-center gap-3"><span className="grid h-11 w-11 place-items-center rounded-2xl border border-amber-300/30 bg-amber-300/10 text-2xl shadow-gold">👑</span><div><p className="text-xs font-bold uppercase tracking-[.24em] text-amber-300">Office tournament</p><h1 className="text-lg font-black tracking-tight sm:text-xl">MASTER OF THRONES</h1></div></div><button onClick={() => setSound(!sound)} aria-label={sound ? "Mute sound" : "Enable sound"} className="glass rounded-xl p-3 text-slate-300">{sound ? <Volume2 size={18}/> : <VolumeX size={18}/>}</button></header>
       {!me && <section className="mx-auto max-w-2xl">
-        <div className="mb-6 text-center"><div className="mb-3 text-6xl gold-glow">♛</div><h2 className="text-3xl font-black sm:text-5xl">Rule the break.</h2><p className="mt-3 text-slate-400">Five quick rounds. One office champion.</p></div>
+        <div className="mb-6 text-center"><div className="mb-3 text-6xl gold-glow">♛</div><h2 className="text-3xl font-black sm:text-5xl">Rule the break.</h2><p className="mt-3 text-slate-400">Collect the most diamonds in five rounds.</p></div>
+        <details className="glass mb-4 rounded-2xl px-5">
+          <summary className="cursor-pointer py-3 font-bold text-amber-200">How to play</summary>
+          <div className="pb-5"><GameGuide /></div>
+        </details>
         <div className="glass rounded-3xl p-5 sm:p-8"><label className="mb-2 block text-sm font-semibold text-slate-300">Your nickname</label><input maxLength={18} value={name} onChange={e => setName(e.target.value)} placeholder="e.g. The Spreadsheet King" className="mb-5 w-full rounded-xl border border-slate-700 bg-slate-950/80 px-4 py-3 text-base outline-none transition focus:border-amber-400"/><p className="mb-2 text-sm font-semibold text-slate-300">Pick your crest</p><div className="mb-6 grid grid-cols-5 gap-2">{AVATARS.map(x => <button key={x} onClick={() => setAvatar(x)} className={`select-none rounded-xl border py-3 text-2xl transition ${avatar === x ? "border-amber-300 bg-amber-300/15 shadow-gold" : "border-slate-800 bg-slate-950/60 hover:border-slate-600"}`}>{x}</button>)}</div>
           <label className="mb-5 flex cursor-pointer items-center gap-2 text-sm text-slate-300"><input type="checkbox" checked={tournament} onChange={e => setTournament(e.target.checked)} className="accent-amber-400"/> Tournament mode <span className="text-slate-500">13–100+ players</span></label>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2"><button disabled={!name.trim() || busy} onClick={() => void createRoom()} className="select-none flex items-center justify-center gap-2 rounded-xl bg-amber-300 px-4 py-3 font-bold text-slate-950 transition hover:bg-amber-200 disabled:opacity-40">{busy ? <LoaderCircle className="animate-spin" size={18}/> : <Plus size={18}/>} Create room</button><div className="flex gap-2"><input value={joinCode} onChange={e => setJoinCode(e.target.value.replace(/\D/g, "").slice(0, 4))} inputMode="numeric" placeholder="Room code" className="min-w-0 flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3 text-center text-base tracking-[.22em] outline-none focus:border-amber-400"/><button onClick={() => void joinRoom()} disabled={!name.trim() || joinCode.length !== 4} className="select-none flex items-center gap-2 rounded-xl border border-slate-700 px-4 font-bold hover:border-amber-300 disabled:opacity-40"><LogIn size={17}/> Join</button></div></div>
@@ -126,15 +266,97 @@ export default function Home() {
       >
         <section className="mb-5 flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-bold uppercase tracking-[.2em] text-amber-300">Room {code}</p><h2 className="text-2xl font-black sm:text-3xl">{spectator ? "Office TV" : phaseTitle[phase]}</h2></div><div className="flex items-center gap-2"><button onClick={() => setSpectator(!spectator)} className="glass flex items-center gap-2 rounded-xl px-3 py-2 text-sm"><Eye size={16}/>{spectator ? "Player view" : "Spectate"}</button><button onClick={reset} className="glass rounded-xl p-2.5 text-slate-400" aria-label="Leave game"><RotateCcw size={17}/></button></div></section>
         {phase === "lobby" && <div className="grid gap-5 lg:grid-cols-[1.35fr_.8fr]"><div className="glass rounded-3xl p-5 sm:p-7"><div className="flex flex-wrap items-start justify-between gap-4"><div><p className="text-sm text-slate-400">Share this room code</p><button onClick={copyLink} className="my-1 flex items-center gap-2 text-5xl font-black tracking-[.18em] gold-text gold-glow">{code}<Copy size={19} className="text-slate-500"/></button><p className="text-xs text-slate-500">{copied ? "Invite link copied!" : "Tap the code to copy the invite link"}</p></div><div className="rounded-xl bg-white p-2"><QRCodeSVG value={roomLink || `master-of-thrones:${code}`} size={94}/></div></div><div className="mt-6 flex items-center justify-between"><h3 className="font-bold"><Users className="mr-2 inline" size={17}/>Players <span className="text-slate-500">{players.length}/100+</span></h3>{!spectator && <button onClick={() => void addBots()} className="select-none rounded-lg border border-slate-700 px-3 py-2 text-xs font-bold text-slate-300 hover:border-amber-300">Add 5 Bots</button>}</div><div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">{players.map(p => <div key={p.id} className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/60 p-3"><span className="text-2xl">{p.avatar}</span><span className="truncate text-sm font-semibold">{p.name}{p.isBot && <small className="ml-1 text-slate-600">AI</small>}</span>{p.id === me.id && <span className="ml-auto text-[10px] text-amber-300">YOU</span>}</div>)}</div>{!spectator && <button onClick={() => void startGame()} disabled={me.id !== hostId || (tournament ? players.length < 13 : players.length < 2)} className="mt-5 w-full select-none rounded-xl bg-amber-300 py-3 font-black text-slate-950 hover:bg-amber-200 disabled:opacity-50">{tournament ? "Start Tournament · Create balanced heats" : "Start Game · ~5 minutes"}</button>}</div>
-          <aside className="glass rounded-3xl p-5"><h3 className="mb-4 font-bold">How to claim the Crown</h3>{showTutorial ? <><div className="rounded-2xl border border-amber-300/20 bg-amber-300/5 p-5"><div className="text-4xl">{tutorials[tutorial].icon}</div><h4 className="mt-3 text-lg font-bold">{tutorials[tutorial].title}</h4><p className="mt-2 min-h-[72px] text-sm leading-relaxed text-slate-400">{tutorials[tutorial].text}</p><div className="mt-4 flex items-center justify-between"><span className="text-xs text-slate-500">{tutorial + 1} / 3</span><div className="flex gap-2"><button onClick={() => setShowTutorial(false)} className="rounded-lg px-3 py-2 text-xs text-slate-400">Got it!</button><button onClick={() => tutorial === 2 ? setShowTutorial(false) : setTutorial(tutorial + 1)} className="rounded-lg bg-amber-300 px-3 py-2 text-xs font-bold text-slate-950">{tutorial === 2 ? "Got it!" : "Next"}</button></div></div></div></> : <button onClick={() => { setTutorial(0); setShowTutorial(true); }} className="mb-4 text-sm text-amber-300">Show 3-card tutorial ↗</button>}<div className="mt-4 space-y-3 text-sm text-slate-400"><p>⚡ Alliance 20s → Secret move 15s → Resolution 10s</p><p>🛡️ AFK players automatically defend</p><p>🏆 Top Diamonds after round 5 wins</p></div>{tournament && <div className="mt-5 rounded-xl border border-blue-400/20 bg-blue-400/5 p-3 text-xs text-blue-200">Tournament: players are assigned to balanced 6–8 player heats. Heat champions advance to the championship finale.</div>}</aside></div>}
+          <aside className="glass rounded-3xl p-5">
+            <h3 className="mb-4 text-lg font-bold">How to play</h3>
+            <GameGuide />
+            {tournament && <p className="mt-4 rounded-xl bg-blue-400/10 p-3 text-sm text-blue-200">Win your heat to reach the final with 50 extra diamonds.</p>}
+          </aside></div>}
 
-        {phase !== "lobby" && <div className="grid gap-5 lg:grid-cols-[1fr_320px]"><section className="glass rounded-3xl p-5 sm:p-7"><div className="mb-5 flex items-center justify-between"><div><p className="text-xs uppercase tracking-widest text-slate-500">Round {Math.min(round, 5)} of 5</p><h3 className="text-xl font-black">{phase === "alliance" ? "Alliance phase" : phase === "action" ? "Secret action" : phase === "resolution" ? "Round results" : "Final standings"}</h3></div>{phase !== "finished" && <div className="grid h-14 w-14 place-items-center rounded-full border-2 border-amber-300/60 text-xl font-black gold-text">{phase === "resolution" ? "✦" : timer}</div>}</div>
-          {phase === "alliance" && !spectator && <div className="mb-5 rounded-xl border border-amber-300/15 bg-amber-300/5 p-4"><p className="mb-3 text-sm text-slate-300">{round === 1 ? "Send an invite. Squads have at most 3 players." : "Choose your side for the Crown conflict."}</p>{round === 1 ? <><div className="mb-3 space-y-2">{invites.filter(i => i.to_player_id === me?.id && i.round === round).map(invite => <div key={invite.id} className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300/30 bg-amber-300/10 p-3"><span className="text-sm">Incoming ally invite from <b>{players.find(p => p.id === invite.from_player_id)?.name ?? "a player"}</b></span><span className="flex gap-2"><button onClick={() => void respondInvite(invite, true)} className="select-none rounded-lg bg-emerald-400 px-3 py-2 text-sm font-bold text-slate-950">Accept</button><button onClick={() => void respondInvite(invite, false)} className="select-none rounded-lg border border-slate-600 px-3 py-2 text-sm">Decline</button></span></div>)}</div><div className="flex flex-wrap gap-2">{players.filter(p => p.id !== me?.id && !p.isBot && !alliances.some(a => a.memberIds.includes(p.id)) && !invites.some(i => i.from_player_id === me?.id && i.to_player_id === p.id && i.status !== "declined")).map(p => <button key={p.id} onClick={() => void invitePlayer(p.id)} className="select-none rounded-lg border border-slate-700 px-3 py-2 text-sm hover:border-amber-300">{p.avatar} Invite {p.name}</button>)}</div><p className="mt-2 text-xs text-slate-500">Requests expire automatically when the alliance phase closes.</p></> : players.find(p => p.id === me?.id)?.isMaster ? <p className="rounded-xl border border-amber-300/25 bg-amber-300/10 p-3 text-sm text-amber-200">👑 You hold the Crown. Everyone else can join the Army or rebel.</p> : <div className="flex gap-2"><button onClick={() => void chooseTeam("loyalist")} className={`select-none flex-1 rounded-lg border p-3 text-sm ${players.find(p => p.id === me?.id)?.team === "loyalist" ? "border-blue-400 bg-blue-400/10 text-blue-200" : "border-slate-700"}`}>🛡️ Join Master&apos;s Army</button><button onClick={() => void chooseTeam("rebel")} className={`select-none flex-1 rounded-lg border p-3 text-sm ${players.find(p => p.id === me?.id)?.team === "rebel" ? "border-red-400 bg-red-400/10 text-red-200" : "border-slate-700"}`}>⚔️ Rebel</button></div>}</div>}
-          {phase === "action" && !spectator && <div className="mb-5"><p className="mb-3 text-sm text-slate-400">Pick a target, then lock one secret move. All moves resolve together.</p><div className="mb-4 flex flex-wrap gap-2">{players.filter(p => p.id !== me?.id).map(p => <button key={p.id} onClick={() => setSelectedTarget(p.id)} className={`select-none rounded-lg border px-3 py-2 text-sm ${selectedTarget === p.id ? "border-amber-300 bg-amber-300/10" : "border-slate-700"}`}>{p.avatar} {p.name}{p.isMaster ? " 👑" : ""}{myAlliance?.memberIds.includes(p.id) ? " · ally" : ""}</button>)}</div>{myAction ? <div className="rounded-xl border border-blue-400/30 bg-blue-400/5 p-4 text-center text-blue-200">🔒 Move locked in. The realm awaits…</div> : <div className="grid gap-2 sm:grid-cols-3"><button onClick={() => void submitMove("ATTACK")} className="select-none rounded-xl border border-red-400/30 bg-red-500/10 p-4 text-left hover:bg-red-500/20"><Swords className="mb-2 text-red-300" size={21}/><b className="block">Attack</b><small className="text-slate-400">Steal 40%</small></button><button onClick={() => void submitMove("DEFEND")} className="select-none rounded-xl border border-blue-400/30 bg-blue-500/10 p-4 text-left hover:bg-blue-500/20"><Shield className="mb-2 text-blue-300" size={21}/><b className="block">Defend</b><small className="text-slate-400">Block + reflect 20</small></button><button onClick={() => void submitMove("BETRAY")} disabled={!myAlliance} className="select-none rounded-xl border border-rose-400/30 bg-rose-500/10 p-4 text-left hover:bg-rose-500/20 disabled:opacity-35"><span className="mb-2 block text-xl">🗡️</span><b className="block">Betray</b><small className="text-slate-400">Steal 50% from ally</small></button></div>}</div>}
-          {phase === "resolution" && <div className="space-y-2">{events.length ? events.map((e, i) => <motion.div initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: i * .07 }} key={`${i}-${e.text}`} className={`rounded-xl border p-3 text-sm ${e.kind === "shield" ? "border-blue-400/25 bg-blue-400/10" : e.kind === "betrayal" ? "border-rose-400/25 bg-rose-400/10" : "border-amber-300/20 bg-amber-300/5"}`}><span className="mr-2">{e.kind === "shield" ? "🛡️" : e.kind === "betrayal" ? "🩸" : e.kind === "loyalty" ? "💙" : e.kind === "comeback" ? "✨" : "💰"}</span>{e.text}</motion.div>) : <p className="rounded-xl bg-slate-900 p-4 text-slate-400">The realm was quiet this round. Every player defended.</p>}<button onClick={nextRound} className="mt-3 w-full rounded-xl bg-amber-300 py-3 font-bold text-slate-950">{round >= 5 ? "See the champion" : "Next round →"}</button></div>}
+        {phase !== "lobby" && <div className="grid grid-cols-1 gap-5 lg:grid-cols-[1fr_320px]"><section className="glass rounded-3xl p-5 sm:p-7"><div className="mb-5 flex items-center justify-between"><div><p className="text-xs uppercase tracking-widest text-slate-500">Round {Math.min(round, 5)} of 5</p><h3 className="text-xl font-black">{phase === "alliance" ? "Alliance phase" : phase === "action" ? "Secret action" : phase === "resolution" ? "Round results" : "Final standings"}</h3></div>{phase !== "finished" && <div className="grid h-14 w-14 place-items-center rounded-full border-2 border-amber-300/60 text-xl font-black gold-text">{timer}</div>}</div>
+          {currentPlayer && !spectator && phase !== "finished" && <p className="mb-4 flex items-center justify-between rounded-xl bg-slate-950/60 px-3 py-2 text-sm">
+            <span>You · Rank {sorted(players).findIndex(p => p.id === me.id) + 1} of {players.length}</span>
+            <b className="text-amber-200">💎 {currentPlayer.diamonds}</b>
+          </p>}
+          {phase === "alliance" && !spectator && <div className="mb-5 space-y-4 rounded-xl border border-amber-300/15 bg-amber-300/5 p-4">
+            {round >= 2 && !currentPlayer?.isMaster && <p className="text-sm text-slate-300">
+              The Army protects the Master and earns 25 if they keep the Crown. Rebels can raid the Master for a share of 30 extra diamonds.
+            </p>}
+            {round >= 2 && (currentPlayer?.isMaster ? <p className="rounded-xl border border-amber-300/25 bg-amber-300/10 p-3 text-sm text-amber-200">👑 You hold the Crown. Everyone else can join the Army or rebel.</p> : <div className="flex gap-2"><button onClick={() => void chooseTeam("loyalist")} aria-pressed={currentPlayer?.team === "loyalist"} className={`select-none flex-1 rounded-lg border p-3 text-sm ${currentPlayer?.team === "loyalist" ? "border-blue-400 bg-blue-400/10 text-blue-200" : "border-slate-700"}`}>🛡️ Join Master&apos;s Army</button><button onClick={() => void chooseTeam("rebel")} aria-pressed={currentPlayer?.team === "rebel"} className={`select-none flex-1 rounded-lg border p-3 text-sm ${currentPlayer?.team === "rebel" ? "border-red-400 bg-red-400/10 text-red-200" : "border-slate-700"}`}>⚔️ Rebel</button></div>)}
+            <div aria-live="polite">
+              <h4 className="font-bold text-amber-200">Your squad · {squad.length || 1}/3</h4>
+              <p className="mt-1 text-sm text-slate-300">{myAlliance
+                ? squad.map(p => p.id === me.id ? "You" : p.name).join(" · ")
+                : "Invite up to two allies. Bots accept immediately."}</p>
+              <p className="mt-2 text-xs leading-5 text-slate-400">{myAlliance
+                ? "Raid the same opponent for a 15% bonus each, or betray an ally and break up the squad."
+                : "You can play solo. Unanswered invites expire when the timer ends."}</p>
+              {inviteError && <p role="alert" className="mt-2 text-sm text-rose-300">{inviteError}</p>}
+            </div>
+            {incoming.map(invite => <div key={invite.id} className="rounded-xl bg-slate-950/60 p-3">
+              <p className="text-sm font-bold">{players.find(p => p.id === invite.from_player_id)?.name} invited you to join their squad.</p>
+              <div className="mt-2 flex gap-2">
+                <button disabled={inviteBusy} onClick={() => void updateInvite(invite.from_player_id, { id: invite.id, accept: true })}
+                  className="min-h-11 flex-1 rounded-lg bg-emerald-400 text-sm font-bold text-slate-950">Accept</button>
+                <button disabled={inviteBusy} onClick={() => void updateInvite(invite.from_player_id, { id: invite.id, accept: false })}
+                  className="min-h-11 flex-1 rounded-lg border border-slate-600 text-sm">Decline</button>
+              </div>
+            </div>)}
+            {squad.length >= 3 ? <p className="text-sm text-amber-200">Squad full</p> :
+              available.length ? <div className="max-h-64 space-y-2 overflow-y-auto">
+                {available.map(player => {
+                  const pending = invites.some(i => i.round === round && i.from_player_id === me.id && i.to_player_id === player.id);
+                  return <div key={player.id} className="flex items-center gap-2 rounded-xl bg-slate-950/60 p-2">
+                    <span>{player.avatar}</span>
+                    <span className="min-w-0 flex-1 truncate text-sm font-semibold">{player.name}
+                      {player.isBot && <small className="block text-slate-400">Bot</small>}
+                    </span>
+                    <button aria-label={`${pending ? "Pending" : "Invite"} ${player.name}`}
+                      disabled={inviteBusy || pending} onClick={() => void updateInvite(player.id)}
+                      className="min-h-11 rounded-lg bg-amber-300 px-3 text-sm font-bold text-slate-950 disabled:opacity-60">
+                      {pending ? "Pending" : "Invite"}
+                    </button>
+                  </div>;
+                })}
+              </div> : !incoming.length && <p className="text-sm text-slate-400">No free players to invite this round.</p>}
+          </div>}
+          {phase === "action" && !spectator && <div className="mb-5">
+            {locking && !myAction ? <p role="status">Locking your move…</p> : myAction ? <p className="rounded-xl bg-blue-400/10 p-4 text-center text-blue-200">
+              🔒 {myAction.move === "BETRAY" ? `Betray ${players.find(p => p.id === myAction.targetId)?.name}` : myAction.move} locked in
+            </p> : <>
+              <p className="mb-3 text-sm text-slate-300">Tap a name, then a move to lock it in. If time runs out, you defend.</p>
+              <div className="mb-4 flex max-h-48 flex-wrap gap-2 overflow-y-auto">
+                {[...allies, ...enemies].map(p => <button key={p.id} aria-pressed={selectedTarget === p.id}
+                  onClick={() => setSelectedTarget(p.id)}
+                  className={`min-h-11 rounded-lg border px-3 py-2 text-sm ${selectedTarget === p.id ? "border-amber-300 bg-amber-300/10" : "border-slate-700"}`}>
+                  {p.avatar} {p.name} · {p.diamonds} 💎{p.isMaster && " 👑"}{myAlliance?.memberIds.includes(p.id) && " · Ally"}
+                </button>)}
+              </div>
+              <div className="grid gap-2 sm:grid-cols-3">
+                <button onClick={() => void submitMove("BETRAY")} disabled={!betrayTarget}
+                  className="rounded-xl border border-rose-400/30 bg-rose-500/10 p-3 text-left disabled:opacity-60">
+                  <b className="block text-rose-200">🗡️ Betray {betrayTarget?.name}</b>
+                  <small className="text-slate-300">{betrayTarget ? "Take up to 50%. Lose up to 30 if they defend. The squad breaks up."
+                    : allies.length ? "Select an ally above." : myAlliance ? "Your allies are protected by Crown loyalty." : "Form a squad in the alliance phase."}</small>
+                </button>
+                <button onClick={() => void submitMove("ATTACK")} disabled={!attackTarget}
+                  className="rounded-xl border border-red-400/30 bg-red-500/10 p-3 text-left disabled:opacity-60">
+                  <b className="block"><Swords className="mr-2 inline text-red-300" size={18}/>Attack {attackTarget?.name}</b>
+                  <small className="text-slate-300">{attackTarget ? "Raiders split 40%. Raid with an ally for a 15% bonus." : enemies.length ? "Select an opponent above." : "No available opponents."}</small>
+                </button>
+                <button onClick={() => void submitMove("DEFEND")} className="rounded-xl border border-blue-400/30 bg-blue-500/10 p-3 text-left">
+                  <b className="block"><Shield className="mr-2 inline text-blue-300" size={18}/>Defend</b>
+                  <small className="text-slate-300">Block all hits. Take up to 20 per raid or 30 per betrayal.</small>
+                </button>
+              </div>
+            </>}
+          </div>}
+          {phase === "resolution" && <div className="space-y-2">{events.length ? [...events].sort((a, b) => Number(b.playerIds.includes(me.id)) - Number(a.playerIds.includes(me.id))).map((e, i) => <motion.div initial={{ opacity: 0, x: -8 }} animate={{ opacity: 1, x: 0 }} transition={{ delay: Math.min(i, 4) * .07 }} key={`${i}-${e.text}`} className={`rounded-xl border p-3 text-sm ${e.kind === "shield" ? "border-blue-400/25 bg-blue-400/10" : e.kind === "betrayal" ? "border-rose-400/25 bg-rose-400/10" : "border-amber-300/20 bg-amber-300/5"}`}><span className="mr-2">{e.kind === "shield" ? "🛡️" : e.kind === "betrayal" ? "🩸" : e.kind === "loyalty" ? "💙" : e.kind === "comeback" ? "✨" : "💰"}</span>{e.text}{e.kind === "betrayal" && <small className="mt-1 block">Squad disbanded. {round < 5 && "You can form a new one next round."}</small>}</motion.div>) : <p className="rounded-xl bg-slate-900 p-4 text-slate-400">The realm was quiet this round. Every player defended.</p>}{!spectator && me.id === hostId && <button onClick={nextRound} className="mt-3 w-full rounded-xl bg-amber-300 py-3 font-bold text-slate-950">{round >= 5 ? "See the champion" : "Next round →"}</button>}</div>}
           {phase === "finished" && <div className="mb-5 rounded-2xl border border-amber-300/30 bg-amber-300/5 p-5 text-center"><div className="text-6xl">👑</div><p className="mt-2 text-sm text-amber-200">MASTER OF THRONES</p><p className="text-2xl font-black">{leader?.avatar} {leader?.name}</p><p className="mt-1 text-slate-400">{leader?.diamonds} Diamonds</p></div>}
-          {(phase === "alliance" || phase === "action") && <button onClick={() => { if (phase === "alliance") advanceAlliance(); else submitMove("DEFEND"); }} className="w-full rounded-xl border border-slate-700 py-3 text-sm text-slate-300">{phase === "alliance" ? "Continue early →" : "Lock in DEFEND →"}</button>}
-        </section><aside className="glass rounded-3xl p-5"><h3 className="mb-4 flex items-center gap-2 font-bold"><Crown size={17} className="text-amber-300"/> Leaderboard</h3>{tournamentCode && bracket && <div className="mb-4 rounded-xl border border-blue-300/20 bg-blue-300/5 p-3"><p className="text-[10px] font-bold uppercase tracking-wider text-blue-200">Office TV tournament code</p><p className="mt-1 text-xl font-black tracking-[.18em] text-blue-100">{tournamentCode}</p><div className="mt-2 space-y-1">{bracket.heats?.map((heat: any) => <p key={heat.heat} className="flex justify-between text-xs text-slate-400"><span>Heat {heat.heat} · R{heat.round}/5</span><span>{heat.winner ? `👑 ${heat.winner.name}` : heat.status}</span></p>)}</div>{bracket.finaleCode && <p className="mt-2 text-xs font-bold text-amber-200">Finale · {bracket.finaleCode}</p>}</div>}<div className="space-y-2">{sorted(players).map((p, i) => <div key={p.id} className={`flex items-center gap-3 rounded-xl p-3 ${i === 0 ? "border border-amber-300/25 bg-amber-300/5" : "bg-slate-950/50"}`}><span className={`w-5 text-center text-sm font-bold ${i === 0 ? "text-amber-300" : "text-slate-600"}`}>{i + 1}</span><span className="text-xl">{p.avatar}</span><span className="min-w-0 flex-1 truncate text-sm font-semibold">{p.name}{p.isMaster && <span className="ml-1">👑</span>}{p.team === "loyalist" && <small className="ml-1 text-blue-300">Army</small>}{p.team === "rebel" && <small className="ml-1 text-red-300">Rebel</small>}</span><span className="flex items-center gap-1 text-sm font-bold gold-text"><Gem size={13}/>{p.diamonds}</span></div>)}</div>{phase === "finished" && <button onClick={reset} className="mt-4 w-full rounded-xl border border-slate-700 py-3 text-sm">Play again</button>}</aside></div>}
+          {phase === "alliance" && !spectator && me.id === hostId && <button disabled={inviteBusy}
+            onClick={() => void advanceAlliance()} className="w-full rounded-xl border border-slate-700 py-3 text-sm text-slate-300 disabled:opacity-50">
+            Continue early →
+          </button>}
+        </section><aside className="glass rounded-3xl p-5"><h3 className="mb-4 flex items-center gap-2 font-bold"><Crown size={17} className="text-amber-300"/> Leaderboard</h3>{tournamentCode && bracket && <div className="mb-4 rounded-xl border border-blue-300/20 bg-blue-300/5 p-3"><p className="text-[10px] font-bold uppercase tracking-wider text-blue-200">Office TV tournament code</p><p className="mt-1 text-xl font-black tracking-[.18em] text-blue-100">{tournamentCode}</p><div className="mt-2 space-y-1">{bracket.heats?.map((heat: any) => <p key={heat.heat} className="flex justify-between text-xs text-slate-400"><span>Heat {heat.heat} · R{heat.round}/5</span><span>{heat.winner ? `👑 ${heat.winner.name}` : heat.status}</span></p>)}</div>{bracket.finaleCode && <p className="mt-2 text-xs font-bold text-amber-200">Finale · {bracket.finaleCode}</p>}</div>}<div className="space-y-2">{sorted(players).map((p, i) => <div key={p.id} className={`flex items-center gap-3 rounded-xl p-3 ${i === 0 ? "border border-amber-300/25 bg-amber-300/5" : "bg-slate-950/50"}`}><span className={`w-5 text-center text-sm font-bold ${i === 0 ? "text-amber-300" : "text-slate-600"}`}>{i + 1}</span><span className="text-xl">{p.avatar}</span><span className="min-w-0 flex-1 truncate text-sm font-semibold">{p.name}{p.id === me.id && <small className="ml-1 text-amber-200">You</small>}{p.isMaster && <span className="ml-1">👑</span>}{p.team === "loyalist" && <small className="ml-1 text-blue-300">Army</small>}{p.team === "rebel" && <small className="ml-1 text-red-300">Rebel</small>}</span><span className="flex items-center gap-1 text-sm font-bold gold-text"><Gem size={13}/>{p.diamonds}</span></div>)}</div>{phase === "finished" && <button onClick={reset} className="mt-4 w-full rounded-xl border border-slate-700 py-3 text-sm">Play again</button>}</aside></div>}
       </motion.div></AnimatePresence>}
     </div>
   </main>;

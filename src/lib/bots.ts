@@ -1,16 +1,17 @@
 import { Action, Alliance, Player } from "@/lib/game";
 
 export function chooseBotMove(bot: Player, players: Player[], alliances: Alliance[], round: number, masterId?: string): Action {
-  const others = players.filter(p => p.id !== bot.id && !p.eliminated);
+  const others = players.filter(p => p.id !== bot.id && !p.eliminated &&
+    !(bot.team === "loyalist" && p.id === masterId) && !(bot.id === masterId && p.team === "loyalist"));
   const allyIds = alliances.find(a => a.memberIds.includes(bot.id))?.memberIds ?? [];
-  const enemy = others.filter(p => !allyIds.includes(p.id) && !(bot.team === "loyalist" && p.id === masterId));
+  const enemy = others.filter(p => !allyIds.includes(p.id));
   const ally = others.filter(p => allyIds.includes(p.id));
   const weak = [...enemy].sort((a, b) => a.diamonds - b.diamonds)[0];
   const threat = [...enemy].sort((a, b) => b.diamonds - a.diamonds)[0];
   const roll = Math.random();
-  if (bot.team === "rebel" && masterId && Math.random() < .62) return { playerId: bot.id, move: "ATTACK", targetId: masterId, locked: true };
+  if (bot.team === "rebel" && enemy.some(p => p.id === masterId) && Math.random() < .62) return { playerId: bot.id, move: "ATTACK", targetId: masterId, locked: true };
   if (ally.length && roll < .23) return { playerId: bot.id, move: "BETRAY", targetId: ally[Math.floor(Math.random() * ally.length)].id, locked: true };
-  if (threat && roll < .31) return { playerId: bot.id, move: "DEFEND", locked: true };
+  if (!weak || (threat && roll < .31)) return { playerId: bot.id, move: "DEFEND", locked: true };
   return { playerId: bot.id, move: "ATTACK", targetId: weak?.id, locked: true };
 }
 

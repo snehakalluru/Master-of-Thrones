@@ -59,6 +59,10 @@ export default function Home() {
   const [spectator, setSpectator] = useState(false); const [tournament, setTournament] = useState(false); const [sound, setSound] = useState(true);
   const [tournamentCode, setTournamentCode] = useState(""); const [tournamentLookup, setTournamentLookup] = useState(""); const [bracket, setBracket] = useState<any>(null); const [impact, setImpact] = useState(false);
   const [copied, setCopied] = useState(false); const roomChannel = useRef<any>(null); const roomDbId = useRef(""); const restored = useRef(false); const resolvedKey = useRef(""); const roomLink = useMemo(() => code && typeof window !== "undefined" ? `${window.location.origin}/?room=${code}` : "", [code]);
+  const musicGain = useRef<GainNode | null>(null);
+  const musicNodes = useRef<OscillatorNode[]>([]);
+  const musicTimer = useRef<number | null>(null);
+  const musicStep = useRef(0);
   const gameOps = useRef<GameOps>({ expireAction: async () => {}, advanceAlliance: async () => {}, nextRound: async () => {}, resolve: async () => {} });
   const ranking = useMemo(() => sorted(players), [players]);
   const leader = ranking[0];
@@ -84,6 +88,90 @@ export default function Home() {
     !alliances.some(a => a.memberIds.includes(i.from_player_id) && a.memberIds.length >= 3));
   const available = opponents.filter(p => !alliances.some(a => a.memberIds.includes(p.id)) &&
     !incoming.some(i => i.from_player_id === p.id));
+
+  const stopMusic = useCallback(() => {
+    if (musicTimer.current !== null) {
+      window.clearInterval(musicTimer.current);
+      musicTimer.current = null;
+    }
+    for (const node of musicNodes.current) {
+      try { node.stop(); } catch {}
+    }
+    musicNodes.current = [];
+    if (musicGain.current && audioContext) {
+      musicGain.current.gain.cancelScheduledValues(audioContext.currentTime);
+      musicGain.current.gain.setTargetAtTime(.0001, audioContext.currentTime, .08);
+      const gain = musicGain.current;
+      window.setTimeout(() => gain.disconnect(), 300);
+    }
+    musicGain.current = null;
+  }, []);
+
+  const startMusic = useCallback((force = false) => {
+    if (!sound && !force) return;
+    armAudio();
+    const ctx = audioContext;
+    if (!ctx || musicGain.current) return;
+
+    const master = ctx.createGain();
+    master.gain.setValueAtTime(.0001, ctx.currentTime);
+    master.gain.exponentialRampToValueAtTime(.028, ctx.currentTime + 1.2);
+    master.connect(ctx.destination);
+    musicGain.current = master;
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = "lowpass";
+    filter.frequency.value = 900;
+    filter.Q.value = 1;
+    filter.connect(master);
+
+    for (const [frequency, volume] of [[55, .32], [82.41, .18], [110, .10]] as const) {
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscillator.type = "sine";
+      oscillator.frequency.value = frequency;
+      gain.gain.value = volume;
+      oscillator.connect(gain);
+      gain.connect(filter);
+      oscillator.start();
+      musicNodes.current.push(oscillator);
+    }
+
+    const melody = [220, 261.63, 329.63, 293.66, 196, 246.94, 329.63, 261.63];
+    const playNote = () => {
+      if (!musicGain.current || ctx.state !== "running") return;
+      const now = ctx.currentTime;
+      const oscillator = ctx.createOscillator();
+      const gain = ctx.createGain();
+      oscillator.type = "triangle";
+      oscillator.frequency.value = melody[musicStep.current % melody.length];
+      musicStep.current++;
+      gain.gain.setValueAtTime(.0001, now);
+      gain.gain.exponentialRampToValueAtTime(.09, now + .08);
+      gain.gain.exponentialRampToValueAtTime(.0001, now + 1.35);
+      oscillator.connect(gain);
+      gain.connect(master);
+      oscillator.start(now);
+      oscillator.stop(now + 1.4);
+    };
+    playNote();
+    musicTimer.current = window.setInterval(playNote, 1700);
+  }, [sound]);
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem("mot-sound");
+      if (saved !== null) setSound(saved !== "off");
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    try { localStorage.setItem("mot-sound", sound ? "on" : "off"); } catch {}
+    if (sound) startMusic();
+    else stopMusic();
+  }, [sound, startMusic, stopMusic]);
+
+  useEffect(() => () => stopMusic(), [stopMusic]);
 
   useEffect(() => {
     setSelectedTarget("");
@@ -295,11 +383,12 @@ export default function Home() {
     if (supabase && roomChannel.current) void roomChannel.current.send({ type: "broadcast", event: "room-state", payload: {} });
   }, []);
   async function transition(next: Phase, from: Phase = phase) { if (supabase) { const response = await fetch(`/api/rooms/${code}/phase`, { method: "POST", signal: AbortSignal.timeout(6500), headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version, from, to: next }) }); const data = await response.json(); if (phaseRef.current.code !== code || phaseRef.current.phase !== from || phaseRef.current.round !== round) return; if (!response.ok) { await refreshCurrentRoom(); throw new Error(data.error); } refreshSequence.current++; setVersion(data.version); setRound(data.round); setPhaseDeadline(data.deadline); setPhase(next); if (next === "alliance") { setActions([]); setEvents([]); } notifyState(); return data; } const nextRound = from === "lobby" ? 1 : from === "resolution" && next === "alliance" ? round + 1 : round; setVersion(version + 1); setRound(nextRound); setPhase(next); setPhaseDeadline(new Date(Date.now() + (phaseSeconds[next] ?? 0) * 1000).toISOString()); return { round: nextRound, version: version + 1 }; }
-  async function createRoom() { if (!name.trim()) return; armAudio(); setBusy(true); const id = crypto.randomUUID(); let room = roomCode(); let dbId = ""; if (supabase) { try { const res = await fetch("/api/rooms", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: id, name: name.trim(), avatar, tournament }) }); const data = await res.json(); if (!res.ok) throw new Error(data.error); room = data.code; dbId = data.id; } catch (e) { alert(e instanceof Error ? e.message : "Could not create room"); setBusy(false); return; } } const p: Player = { id, name: name.trim().slice(0, 18), avatar, diamonds: 100, team: "free" }; roomDbId.current = dbId; setMe(p); setPlayers([p]); setHostId(id); setCode(room); setPhase("lobby"); setBusy(false); }
-  async function joinRoom() { if (!name.trim() || joinCode.trim().length !== 4) return; armAudio(); const id = crypto.randomUUID(); if (supabase) { const res = await fetch(`/api/rooms/${joinCode.trim()}/players`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: id, name: name.trim(), avatar }) }); const data = await res.json(); if (!res.ok) { alert(data.error); return; } } const p: Player = { id, name: name.trim().slice(0, 18), avatar, diamonds: 100, team: "free" }; setMe(p); setCode(joinCode.trim()); if (supabase) { const res = await fetch(`/api/rooms/${joinCode.trim()}`); const room = await res.json(); roomDbId.current = room.id; const next = (room.players ?? []).map((x: any) => ({ id: x.id, name: x.name, avatar: x.avatar, diamonds: x.diamonds, team: x.team, isMaster: x.is_master, isBot: x.is_bot, crown: x.crown })); setPlayers(next); setAlliances((room.alliances ?? []).map((a: any) => ({ id: a.id, memberIds: a.member_ids }))); setActions((room.actions ?? []).map((a: any) => ({ playerId: a.player_id, move: a.move, targetId: a.target_id ?? undefined, locked: true }))); setInvites(room.pending_invites ?? []); setPhase(room.phase ?? "lobby"); setRound(room.round ?? 0); setVersion(room.round_version ?? 0); setPhaseDeadline(room.phase_deadline); setHostId(room.host_id); setTournamentCode(room.tournament_code ?? ""); } else setPlayers([p]); }
+  async function createRoom() { if (!name.trim()) return; armAudio(); startMusic(); setBusy(true); const id = crypto.randomUUID(); let room = roomCode(); let dbId = ""; if (supabase) { try { const res = await fetch("/api/rooms", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: id, name: name.trim(), avatar, tournament }) }); const data = await res.json(); if (!res.ok) throw new Error(data.error); room = data.code; dbId = data.id; } catch (e) { alert(e instanceof Error ? e.message : "Could not create room"); setBusy(false); return; } } const p: Player = { id, name: name.trim().slice(0, 18), avatar, diamonds: 100, team: "free" }; roomDbId.current = dbId; setMe(p); setPlayers([p]); setHostId(id); setCode(room); setPhase("lobby"); setBusy(false); }
+  async function joinRoom() { if (!name.trim() || joinCode.trim().length !== 4) return; armAudio(); startMusic(); const id = crypto.randomUUID(); if (supabase) { const res = await fetch(`/api/rooms/${joinCode.trim()}/players`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: id, name: name.trim(), avatar }) }); const data = await res.json(); if (!res.ok) { alert(data.error); return; } } const p: Player = { id, name: name.trim().slice(0, 18), avatar, diamonds: 100, team: "free" }; setMe(p); setCode(joinCode.trim()); if (supabase) { const res = await fetch(`/api/rooms/${joinCode.trim()}`); const room = await res.json(); roomDbId.current = room.id; const next = (room.players ?? []).map((x: any) => ({ id: x.id, name: x.name, avatar: x.avatar, diamonds: x.diamonds, team: x.team, isMaster: x.is_master, isBot: x.is_bot, crown: x.crown })); setPlayers(next); setAlliances((room.alliances ?? []).map((a: any) => ({ id: a.id, memberIds: a.member_ids }))); setActions((room.actions ?? []).map((a: any) => ({ playerId: a.player_id, move: a.move, targetId: a.target_id ?? undefined, locked: true }))); setInvites(room.pending_invites ?? []); setPhase(room.phase ?? "lobby"); setRound(room.round ?? 0); setVersion(room.round_version ?? 0); setPhaseDeadline(room.phase_deadline); setHostId(room.host_id); setTournamentCode(room.tournament_code ?? ""); } else setPlayers([p]); }
   async function addBots() { const count = Math.min(5, 100 - players.length); const bots = makeBots(count, players); if (supabase && code) { const res = await fetch(`/api/rooms/${code}/players`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ players: bots }) }); if (!res.ok) { alert((await res.json()).error); return; } } setPlayers(current => [...current, ...bots.filter(bot => !current.some(p => p.id === bot.id))]); notifyState(); }
   async function startGame() {
     armAudio();
+    startMusic();
     if (tournament && players.length < 13) { alert("Tournament Mode needs at least 13 players. Add the office roster, then start."); return; }
     if (tournament && !supabase) { alert("Tournament Mode needs a configured Supabase project so players can move between heat rooms."); return; }
     if (tournament && players.length >= 13 && supabase) { try { const response = await fetch(`/api/rooms/${code}/start-tournament`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ playerId: me?.id }) }); const data = await response.json(); if (!response.ok) throw new Error(data.error); const assignments = data.heats.flatMap((heat: any) => heat.players.map((p: Player) => ({ playerId: p.id, code: heat.code, roomId: heat.roomId, players: heat.players }))); await roomChannel.current?.send({ type: "broadcast", event: "tournament-start", payload: { assignments, tournamentCode: data.tournamentCode } }); setTournamentCode(data.tournamentCode); setBracket(data); const mine = assignments.find((item: any) => item.playerId === me?.id); if (mine) { roomDbId.current = mine.roomId; setCode(mine.code); setPlayers(mine.players); setPhase("alliance"); setRound(1); setVersion(1); setPhaseDeadline(new Date(Date.now() + 20000).toISOString()); } return; } catch (e) { alert(e instanceof Error ? e.message : "Tournament could not start"); return; } }
@@ -411,6 +500,7 @@ export default function Home() {
     const target = move === "BETRAY" ? betrayTarget : attackTarget;
     if (move !== "DEFEND" && !target) return;
     armAudio();
+    startMusic();
     const action: Action = { playerId: me.id, move, targetId: move === "DEFEND" ? undefined : target?.id, locked: true };
     setLocking(true);
     try {
@@ -434,7 +524,7 @@ export default function Home() {
 
   return <main className="safe-page royal-bg noise min-h-[100dvh]">
     <div className="mx-auto max-w-5xl">
-      <header className="mb-8 flex items-center justify-between"><div className="flex items-center gap-3"><span className="grid h-11 w-11 place-items-center rounded-2xl border border-amber-300/30 bg-amber-300/10 text-2xl shadow-gold">👑</span><div><p className="text-xs font-bold uppercase tracking-[.24em] text-amber-300">Office tournament</p><h1 className="text-lg font-black tracking-tight sm:text-xl">MASTER OF THRONES</h1></div></div><button onClick={() => setSound(!sound)} aria-label={sound ? "Mute sound" : "Enable sound"} className="glass rounded-xl p-3 text-slate-300">{sound ? <Volume2 size={18}/> : <VolumeX size={18}/>}</button></header>
+      <header className="mb-8 flex items-center justify-between"><div className="flex items-center gap-3"><span className="grid h-11 w-11 place-items-center rounded-2xl border border-amber-300/30 bg-amber-300/10 text-2xl shadow-gold">👑</span><div><p className="text-xs font-bold uppercase tracking-[.24em] text-amber-300">Office tournament</p><h1 className="text-lg font-black tracking-tight sm:text-xl">MASTER OF THRONES</h1></div></div><button onClick={() => { const next = !sound; setSound(next); if (next) { armAudio(); startMusic(true); } else stopMusic(); }} aria-label={sound ? "Mute sound and music" : "Enable sound and music"} className="glass rounded-xl p-3 text-slate-300">{sound ? <Volume2 size={18}/> : <VolumeX size={18}/>}</button></header>
       {!me && <section className="mx-auto max-w-2xl">
         <div className="mb-6 text-center"><div className="mb-3 text-6xl gold-glow">♛</div><h2 className="text-3xl font-black sm:text-5xl">Rule the break.</h2><p className="mt-3 text-slate-400">Collect the most diamonds in five rounds.</p></div>
         <details className="glass mb-4 rounded-2xl px-5">
